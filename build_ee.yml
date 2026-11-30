@@ -27,6 +27,12 @@
 # credential attached to the AAP job template:
 #   vault_registry_credentials  registry host -> {username, password}
 #   vault_hub_token             Private Automation Hub token (collections)
+#   vault_galaxy_tokens         optional: galaxy server name -> token, for
+#                               servers in ee_galaxy_servers without "token:"
+#
+# Collections are downloaded from the servers in ee_galaxy_servers
+# (config/settings.yml), in that order. This playbook writes the ansible.cfg
+# for them; it is only used in the "galaxy" build stage and is NOT shipped.
 # =============================================================================
 - name: Build Execution Environment from a single definition file
   hosts: ee_builders
@@ -43,6 +49,8 @@
     # <registry-host>[:port][/namespace...]  e.g. quay.io/myorg/aap-26
     __destination_regex: '^(localhost|[a-z0-9-]+(\.[a-z0-9-]+)+)(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)*$'
     __pushing: "{{ push | bool and not render_only | bool }}"
+    # Galaxy server names become ansible.cfg sections / env var names
+    __galaxy_name_regex: '^[a-z][a-z0-9_]*$'
 
   pre_tasks:
     # ---- Everything in this section is evaluated on the CONTROLLER side
@@ -173,7 +181,15 @@
         - render_only | bool
         - vault_hub_token is not defined
 
-    - name: Fail if the hub token is missing
+    # Frozen as facts (not lazy vars): the role call below overrides
+    # ee_pull_collections_from_hub, which must not refer back to itself.
+    - name: Work out how collections are downloaded
+      ansible.builtin.set_fact:
+        # Multi-server mode (ee_galaxy_servers); otherwise the role's single-hub ansible.cfg
+        __multi_galaxy: "{{ ee_pull_collections_from_hub | bool and ee_galaxy_servers is defined }}"
+        __role_pull_from_hub: "{{ ee_pull_collections_from_hub | bool and ee_galaxy_servers is not defined }}"
+
+    - name: Fail if the hub token is missing (single-hub mode, no ee_galaxy_servers)
       ansible.builtin.assert:
         that: vault_hub_token is defined and vault_hub_token | length > 0
         fail_msg: >-
@@ -181,7 +197,90 @@
           CLI: add it to config/vault.yml (see config/vault.yml.example).
           AAP: attach an "EE Builder Secrets" credential to the job template.
         quiet: true
-      when: ee_pull_collections_from_hub | bool
+      when:
+        - ee_pull_collections_from_hub | bool
+        - not __multi_galaxy | bool
+
+    # ---- Galaxy servers (collections): validate + expand ee_galaxy_servers
+    - name: Validate ee_galaxy_servers entries
+      ansible.builtin.assert:
+        that:
+          - ee_galaxy_servers is sequence and ee_galaxy_servers is not string
+          - ee_galaxy_servers | length > 0
+          - ee_galaxy_servers | rejectattr('name', 'defined') | list | length == 0
+          - ee_galaxy_servers | map(attribute='name') | reject('regex', __galaxy_name_regex) | list | length == 0
+          - ee_galaxy_servers | selectattr('url', 'defined') | selectattr('hub', 'defined') | list | length == 0
+          - ee_galaxy_servers | rejectattr('url', 'defined') | rejectattr('hub', 'defined') | list | length == 0
+        fail_msg: >-
+          ee_galaxy_servers (config/settings.yml) must be a non-empty list. Each
+          entry needs a "name" (lowercase letters, digits, underscores, starting
+          with a letter) and EXACTLY ONE of "url" (a galaxy server API URL) or
+          "hub" (a Private Automation Hub / AAP gateway host).
+        quiet: true
+      when: __multi_galaxy | bool
+
+    - name: Normalise galaxy tokens (AAP injects them as a YAML string)
+      ansible.builtin.set_fact:
+        __galaxy_tokens: >-
+          {{ ((vault_galaxy_tokens | from_yaml) if vault_galaxy_tokens is string
+              else vault_galaxy_tokens) | default({}, true)
+             if vault_galaxy_tokens is defined else {} }}
+      no_log: true
+      when: __multi_galaxy | bool
+
+    - name: Expand ee_galaxy_servers into ansible-galaxy servers
+      block:
+        - name: Expand ee_galaxy_servers into ansible-galaxy servers
+          ansible.builtin.set_fact:
+            # A "hub" entry becomes one server per repository, named
+            # <name>_<repository> (dashes -> underscores), in the listed order.
+            __galaxy_servers: >-
+              {%- set out = [] -%}
+              {%- for s in ee_galaxy_servers -%}
+              {#-   token: explicit "token:", else vault_galaxy_tokens[token_name | name] #}
+              {#-   A "token:" key that refers to an undefined variable must FAIL
+                    (rescue below), not silently become "no token". #}
+              {%-   set token = (s.token | string) if ('token' in s and s.token is not none)
+                                else __galaxy_tokens[s.token_name | default(s.name)] | default('') -%}
+              {%-   set common = {
+                      'token': token,
+                      'auth_url': s.auth_url | default(''),
+                      'validate_certs': s.validate_certs | default(ee_validate_certs | default(true)) | bool,
+                      'timeout': s.timeout | default('')
+                    } -%}
+              {%-   if s.hub is defined -%}
+              {%-     set legacy = (s.aap_version | default(ee_aap_version) | string) is version('2.5', '<') -%}
+              {%-     for repo in s.repositories | default(['published', 'rh-certified', 'validated', 'community']) -%}
+              {%-       set path = ('/api/galaxy/content/' if legacy else '/pulp_ansible/galaxy/') ~ repo ~ '/' -%}
+              {%-       set _ = out.append(common | combine({
+                          'name': s.name ~ '_' ~ (repo | replace('-', '_')),
+                          'url': 'https://' ~ (s.hub | regex_replace('^https?://', '') | regex_replace('/+$', '')) ~ path
+                        })) -%}
+              {%-     endfor -%}
+              {%-   else -%}
+              {%-     set _ = out.append(common | combine({'name': s.name, 'url': s.url})) -%}
+              {%-   endif -%}
+              {%- endfor -%}
+              {{ out }}
+          no_log: true
+      rescue:
+        - name: Explain why the galaxy servers could not be resolved
+          ansible.builtin.fail:
+            msg: >-
+              Could not resolve ee_galaxy_servers (config/settings.yml). Usually a
+              "token:" refers to a secret that isn't set (e.g. vault_hub_token):
+              add it to config/vault.yml, or attach the credential that provides
+              it in AAP. Error: {{ ansible_failed_result.msg | default('unknown') }}
+      when: __multi_galaxy | bool
+
+    - name: Make sure galaxy server names are unique (after expanding hub entries)
+      ansible.builtin.assert:
+        that: __galaxy_servers | map(attribute='name') | unique | length == __galaxy_servers | length
+        fail_msg: >-
+          Duplicate galaxy server names: {{ __galaxy_servers | map(attribute='name') | list }}.
+          Give each ee_galaxy_servers entry a unique name.
+        quiet: true
+      when: __multi_galaxy | bool
 
     # ---- From here on, tasks run ON THE EE BUILDER VM.
     - name: Gather builder VM user facts
@@ -233,9 +332,62 @@
               | ternary('stored credentials for ' ~ __dest_host,
                         'none stored for ' ~ __dest_host ~ ' (existing podman login on the builder VM)')) }}
 
+    - name: Show where collections come from (in order; tokens are never shown)
+      ansible.builtin.debug:
+        msg: "{{ __lines if __multi_galaxy | bool else [__single] }}"
+      vars:
+        __lines: >-
+          {%- set out = [] -%}
+          {%- for srv in __galaxy_servers | default([]) -%}
+          {%-   set _ = out.append(srv.name ~ '  |  ' ~ srv.url
+                  ~ '  |  ' ~ ('token' if srv.token | length > 0 else 'no token')
+                  ~ '  |  ' ~ ('verify TLS' if srv.validate_certs else 'NO TLS verify')) -%}
+          {%- endfor -%}
+          {{ out }}
+        __single: >-
+          {{ ee_pull_collections_from_hub | bool
+             | ternary('single hub (role default): ' ~ (ee_ah_host | default('?')),
+                       'ansible-galaxy defaults (galaxy.ansible.com) - ee_pull_collections_from_hub is false') }}
+
   tasks:
     - name: Build the EE, always cleaning up the build directory
       block:
+        - name: Create build directory on the builder VM
+          ansible.builtin.file:
+            path: "{{ __ee_build_dir }}"
+            state: directory
+            mode: "0700"
+          when: __multi_galaxy | bool
+
+        # Used ONLY in the "galaxy" build stage (ADDed in prepend_galaxy), so
+        # tokens never reach the final image. Deleted with the build directory.
+        - name: Write ansible.cfg with the galaxy servers
+          ansible.builtin.copy:
+            dest: "{{ __ee_build_dir }}/ansible.cfg"
+            mode: "0600"
+            content: |
+              # Generated by build_ee.yml from ee_galaxy_servers (config/settings.yml).
+              # Used only in the galaxy build stage - not shipped in the image.
+              [galaxy]
+              server_list = {{ __galaxy_servers | map(attribute='name') | join(', ') }}
+              {% for srv in __galaxy_servers %}
+
+              [galaxy_server.{{ srv.name }}]
+              url = {{ srv.url }}
+              validate_certs = {{ srv.validate_certs | bool }}
+              {% if srv.token | length > 0 %}
+              token = {{ srv.token | replace('%', '%%') }}
+              {% endif %}
+              {% if srv.auth_url | length > 0 %}
+              auth_url = {{ srv.auth_url }}
+              {% endif %}
+              {% if srv.timeout | string | length > 0 %}
+              timeout = {{ srv.timeout }}
+              {% endif %}
+              {% endfor %}
+          no_log: true
+          when: __multi_galaxy | bool
+
         - name: Build EE with infra.ee_utilities.ee_builder
           ansible.builtin.include_role:
             name: infra.ee_utilities.ee_builder
@@ -243,6 +395,9 @@
             ee_builder_dir: "{{ __ee_build_dir }}"
             ee_builder_dir_clean: "{{ not (render_only | bool or keep_context | bool) }}"
             ee_build_files_only: "{{ render_only | bool }}"
+            # Multi-server mode: this playbook supplies ansible.cfg (above), so
+            # the role must not write its single-hub one.
+            ee_pull_collections_from_hub: "{{ __role_pull_from_hub }}"
             ee_image_push: "{{ __pushing | bool }}"
             ee_registry_dest: "{{ __ee_destination }}"
             # Empty string = omitted by the role -> podman's existing login (if any)
@@ -256,7 +411,17 @@
                     | combine({
                         'name': __ee_name,
                         'tags': [__ee_version] + (ee_tag_latest | bool | ternary(['latest'], []))
-                      }) }}"
+                      })
+                    | combine(__galaxy_cfg_injection if __multi_galaxy | bool else {}) }}"
+            # Add our ansible.cfg to the build context and install it FIRST in
+            # the galaxy stage (before any prepend_galaxy steps of the EE file).
+            __galaxy_cfg_injection:
+              build_files: "{{ (__ee_definition.build_files | default([])) + [{'src': 'ansible.cfg', 'dest': 'configs'}] }}"
+              build_steps: >-
+                {{ (__ee_definition.build_steps | default({}, true)) | combine({
+                     'prepend_galaxy': ['ADD _build/configs/ansible.cfg /etc/ansible/ansible.cfg']
+                                       + ((__ee_definition.build_steps | default({}, true)).prepend_galaxy | default([], true))
+                   }) }}
       always:
         - name: Remove build directory, even if the build failed (its ansible.cfg holds the hub token)
           ansible.builtin.file:

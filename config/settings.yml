@@ -42,14 +42,62 @@ ee_update_base_images: true
 ee_stream: downstream
 
 # -----------------------------------------------------------------------------
-# Source: collections. Collections are pulled from your Private Automation Hub
-# (published, rh-certified, validated and community repos, in that order).
-# The hub token is only used during the build and is NOT left in the image.
+# Source: collections. Downloaded during the build from the galaxy servers
+# below. build_ee.yml writes them into an ansible.cfg that is only used in the
+# "galaxy" build stage: tokens are NOT left in the image.
+#
+# HOW ansible-galaxy PICKS A SERVER: it asks EVERY server and installs the
+# NEWEST version that matches the requirement, wherever it comes from. Order
+# only breaks ties (same version on two servers -> the one listed first).
+# So the list is not a strict "PAH first, internet as fallback". To force a
+# collection to come from one server, set "source:" on it in the EE file:
+#     - name: community.general
+#       source: pah_published        # a server name from below (or its URL)
+# or pin "version:" to what your PAH has.
+#
+# Entry keys:
+#   name            required. Lowercase letters, digits, "_" (ansible.cfg section name)
+#   hub: <host>     a Private Automation Hub / AAP 2.5+ gateway host. Expands to
+#                   one server per repository, named <name>_<repository>
+#                   (e.g. pah_published, pah_rh_certified, ...), in order:
+#     repositories  default [published, rh-certified, validated, community]
+#     aap_version   default ee_aap_version; < 2.5 uses the old /api/galaxy/ paths
+#   url: <url>      OR any other galaxy server API URL (exactly one of hub/url)
+#   token           optional. Default: vault_galaxy_tokens[token_name or name]
+#   token_name      optional key to look up in vault_galaxy_tokens (to share
+#                   one token between several servers)
+#   auth_url        optional SSO token URL (console.redhat.com offline tokens)
+#   validate_certs  optional, default ee_validate_certs
+#   timeout         optional, seconds
+#
+# Set ee_pull_collections_from_hub: false to write no ansible.cfg at all
+# (ansible-galaxy then uses galaxy.ansible.com only). Remove ee_galaxy_servers
+# to fall back to the role's built-in single-hub config (ee_ah_host/ee_ah_token).
 # -----------------------------------------------------------------------------
 ee_pull_collections_from_hub: true
-ee_ah_host: pah.example.com                    # CHANGE ME: PAH (or AAP 2.5+ gateway) hostname
-ee_ah_token: "{{ vault_hub_token }}"
-ee_aap_version: 2.6                            # >= 2.5 uses the /pulp_ansible/galaxy/ API paths
+ee_aap_version: 2.6               # default for "hub:" entries; >= 2.5 uses /pulp_ansible/galaxy/ paths
+
+ee_galaxy_servers:
+  # Your Private Automation Hub (or AAP 2.5+ gateway): published, rh-certified,
+  # validated and community repositories.
+  - name: pah
+    hub: pah.example.com          # CHANGE ME
+    token: "{{ vault_hub_token }}"
+
+  # Red Hat Automation Hub on console.redhat.com (certified + validated content).
+  # Both use the same offline token: vault_galaxy_tokens.rh_console
+  - name: certified
+    url: https://console.redhat.com/api/automation-hub/content/published/
+    auth_url: https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token
+    token_name: rh_console
+  - name: validated
+    url: https://console.redhat.com/api/automation-hub/content/validated/
+    auth_url: https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token
+    token_name: rh_console
+
+  # Public Ansible Galaxy (no token)
+  - name: community
+    url: https://galaxy.ansible.com/
 
 # -----------------------------------------------------------------------------
 # ansible-builder behaviour

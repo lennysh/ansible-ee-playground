@@ -30,7 +30,16 @@ vault_registry_credentials:
   #   password: "changeme"
 
 # Private Automation Hub API token, used to download collections during builds
+# (referenced by the "pah" entry of ee_galaxy_servers in config/settings.yml)
 vault_hub_token: "changeme"
+
+# Tokens for the OTHER galaxy servers in ee_galaxy_servers, keyed by the
+# entry's token_name (or name if it has none). Leave out servers that need no
+# token (e.g. galaxy.ansible.com).
+vault_galaxy_tokens:
+  # console.redhat.com offline token (https://console.redhat.com/ansible/automation-hub/token),
+  # shared by the "certified" and "validated" servers
+  rh_console: "changeme"
 
 # -----------------------------------------------------------------------------
 # Only needed for aap/configure_aap.yml (setting up AAP as code)

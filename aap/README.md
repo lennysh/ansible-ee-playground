@@ -49,7 +49,7 @@ What changes compared with running on the CLI:
 | :-- | :-- | :-- |
 | Inventory | `inventory.yml` (localhost) | "EE Builders" inventory, host in group **`ee_builders`** |
 | Builder collections | `ansible-galaxy collection install` | Installed automatically on project sync from `collections/requirements.yml` |
-| Secrets | `config/vault.yml` | **"EE Builder Secrets"** credential. It injects the same `vault_registry_credentials` + `vault_hub_token` variables. |
+| Secrets | `config/vault.yml` | **"EE Builder Secrets"** credential. It injects the same `vault_registry_credentials` + `vault_hub_token` variables. Optional **"EE Builder Galaxy Tokens"** credential for `vault_galaxy_tokens` (extra galaxy servers). |
 | Destination | `destination:` in each EE file | Same. Nothing to configure in AAP per EE. |
 | Picking the EE | `-e ee_file=...` | Survey drop-down |
 | Reviewing a change | `-e render_only=true` | Survey **Preview only? = true**. The generated file is printed in the job output. |
@@ -125,6 +125,8 @@ It creates:
 | :-- | :-- | :-- |
 | Credential type | EE Builder Secrets | Registry credentials map (per host) + hub token, injected as extra vars |
 | Credential | EE Builder Secrets | Values copied from `config/vault.yml` (`vault_registry_credentials`, `vault_hub_token`) |
+| Credential type | EE Builder Galaxy Tokens | Tokens for the other galaxy servers in `ee_galaxy_servers` (e.g. console.redhat.com), injected as `vault_galaxy_tokens` |
+| Credential | EE Builder Galaxy Tokens | *Only if `config/vault.yml` sets `vault_galaxy_tokens`.* Also attached to the job template |
 | Credential | EE Builder VM SSH | Machine credential for the `ee-builder` user |
 | Project | Ansible EE Playground | This repo, updated on every launch |
 | Inventory | EE Builders | Builder VM host, in group `ee_builders` |
@@ -295,6 +297,8 @@ removes the build files from the VM.
 | `skipping: no hosts matched` | The builder VM isn't in a group named exactly `ee_builders` in the job's inventory. |
 | `couldn't resolve module/action 'containers.podman...'` or role `infra.ee_utilities.ee_builder` not found | Project sync didn't install `collections/requirements.yml`. Check the organization's Galaxy credentials and the project sync output. |
 | `Missing vault_hub_token` | Attach the **EE Builder Secrets** credential to the job template. |
+| `Could not resolve ee_galaxy_servers ... refers to a secret that isn't set` | A `token:` in `ee_galaxy_servers` uses a variable no attached credential provides. Attach **EE Builder Secrets** (for `vault_hub_token`) or **EE Builder Galaxy Tokens** (for `vault_galaxy_tokens`). |
+| Galaxy server shows `no token` in the job output | Its `token_name` (or name) is missing from the **EE Builder Galaxy Tokens** YAML, or that credential isn't attached. |
 | `authentication required` on push, or `push auth: none stored for <host>` in the build plan | Add that exact registry host (with port, if any) to the credential's registry YAML. |
 | `vault_registry_credentials must map registry host -> {username, password}` | The registry YAML in the credential is malformed. Each host needs `username` and `password`. |
 | `Permission denied (publickey)` | Check the Machine credential's user and key, and `~ee-builder/.ssh/authorized_keys` on the VM. |

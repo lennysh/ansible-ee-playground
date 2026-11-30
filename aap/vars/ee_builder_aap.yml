@@ -59,10 +59,45 @@ controller_credential_types:
         vault_registry_credentials: !unsafe "{{ registry_credentials }}"
         vault_hub_token: !unsafe "{{ hub_token }}"
 
+  # Optional: tokens for the OTHER galaxy servers in ee_galaxy_servers
+  # (config/settings.yml), e.g. console.redhat.com. A separate type because
+  # AAP doesn't allow changing the inputs of a credential type in use.
+  - name: EE Builder Galaxy Tokens
+    description: Tokens for extra galaxy servers (ee_galaxy_servers) used by build_ee.yml
+    kind: cloud
+    inputs:
+      fields:
+        - id: galaxy_tokens
+          type: string
+          label: Galaxy server tokens (YAML)
+          multiline: true
+          secret: true
+          help_text: >-
+            YAML mapping of galaxy server token_name (or name) from
+            ee_galaxy_servers to its token. Example:
+            rh_console: "eyJhbGciOi..."
+    injectors:
+      extra_vars:
+        vault_galaxy_tokens: !unsafe "{{ galaxy_tokens }}"
+
 # -----------------------------------------------------------------------------
 # Credentials
 # -----------------------------------------------------------------------------
-controller_credentials:
+# The "EE Builder Galaxy Tokens" credential is only created (and attached to
+# the job template) when config/vault.yml defines vault_galaxy_tokens.
+ee_builder_has_galaxy_tokens: "{{ vault_galaxy_tokens is defined and vault_galaxy_tokens | length > 0 }}"
+
+controller_credentials: "{{ __ee_builder_credentials + (__ee_builder_galaxy_credential if ee_builder_has_galaxy_tokens | bool else []) }}"
+
+__ee_builder_galaxy_credential:
+  - name: EE Builder Galaxy Tokens
+    description: Tokens for extra galaxy servers used by build_ee.yml
+    credential_type: EE Builder Galaxy Tokens
+    organization: "{{ ee_builder_aap_organization }}"
+    inputs:
+      galaxy_tokens: "{{ vault_galaxy_tokens | default({}) | to_nice_yaml }}"
+
+__ee_builder_credentials:
   - name: EE Builder Secrets
     description: Secrets used by build_ee.yml
     credential_type: EE Builder Secrets
@@ -135,9 +170,9 @@ controller_templates:
     playbook: build_ee.yml
     inventory: EE Builders
     execution_environment: "{{ ee_builder_aap_job_ee }}"
-    credentials:
-      - EE Builder VM SSH
-      - EE Builder Secrets
+    credentials: >-
+      {{ ['EE Builder VM SSH', 'EE Builder Secrets']
+         + (['EE Builder Galaxy Tokens'] if ee_builder_has_galaxy_tokens | bool else []) }}
     allow_simultaneous: false     # one build at a time on the builder VM
     survey_enabled: true
     survey_spec:

@@ -34,12 +34,15 @@ destination: pah.example.com/custom-ees
 base_image: registry.redhat.io/ansible-automation-platform/ee-minimal-rhel9:2.16
 
 dependencies:
-  # Collections - pulled from your Private Automation Hub (see config/settings.yml)
+  # Collections - downloaded from the galaxy servers in ee_galaxy_servers
+  # (config/settings.yml). ansible-galaxy picks the NEWEST matching version
+  # from ANY of them. Use "source:" to force a server (name or URL).
   galaxy:
     collections:
       - name: ansible.posix
       - name: community.general
         version: ">=9.0.0,<10.0.0"   # pin ranges for reproducible builds
+        # source: pah_published      # only from your PAH's published repo
       # A collection straight from a git repo (git must exist in the base image):
       # - name: https://git.example.com/automation/my_collection.git
       #   type: git

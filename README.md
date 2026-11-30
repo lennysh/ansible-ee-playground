@@ -47,6 +47,7 @@ There are two ways to run a build, both using the same files:
 - [Building an EE](#building-an-ee)
 - [Adding a new EE](#adding-a-new-ee)
 - [Releasing a new version of an EE](#releasing-a-new-version-of-an-ee)
+- [Collection sources](#collection-sources)
 - [Destinations and registry credentials](#destinations-and-registry-credentials)
 - [Naming and versioning rules](#naming-and-versioning-rules)
 - [Where do custom build commands go? (ansible-builder stages)](docs/ansible-builder-stages.md)
@@ -81,9 +82,12 @@ There are two ways to run a build, both using the same files:
                AAP Automation Controller uses the EE
 ```
 
-* **Collections** are pulled from your **Private Automation Hub** during the
-  build. The hub token is only present in the intermediate "galaxy" build
-  stage. It is **not** in the final image.
+* **Collections** are downloaded during the build from the **galaxy servers**
+  listed in `ee_galaxy_servers` (`config/settings.yml`): your Private
+  Automation Hub plus, optionally, console.redhat.com, galaxy.ansible.com or
+  any other galaxy server. See [Collection sources](#collection-sources).
+  Their tokens are only present in the intermediate "galaxy" build stage.
+  They are **not** in the final image.
 * **Base images** come from wherever each EE's `base_image` points, usually
   `registry.redhat.io`.
 * **Destination** is set **per EE** with `destination:`.
@@ -198,8 +202,8 @@ Open [`config/settings.yml`](config/settings.yml) and set at least:
 
 | Setting | What it is |
 | :-- | :-- |
-| `ee_ah_host` | Your Private Automation Hub (or AAP 2.5+ gateway) hostname, used to download collections |
-| `ee_aap_version` | Your AAP version (`2.5`, `2.6`, ...) |
+| `ee_galaxy_servers` | Where collections are downloaded from: set the `hub:` host of the `pah` entry to your Private Automation Hub (or AAP 2.5+ gateway), and keep/remove the other servers. See [Collection sources](#collection-sources). |
+| `ee_aap_version` | Your AAP version (`2.5`, `2.6`, ...). Picks the API paths for `hub:` entries. |
 | `ee_default_destination` | *Optional.* Fallback destination for EE files without `destination:`. Leave unset to make every EE declare its own. |
 
 Where images are pushed is **not** a global setting. Each EE file sets its own
@@ -209,7 +213,7 @@ Where images are pushed is **not** a global setting. Each EE file sets its own
 
 ```bash
 cp config/vault.yml.example config/vault.yml
-vi config/vault.yml                 # one credentials entry per registry host + hub token
+vi config/vault.yml                 # one credentials entry per registry host + hub token (+ other galaxy tokens)
 ansible-vault encrypt config/vault.yml
 ```
 
@@ -308,6 +312,66 @@ changed between versions. To rebuild an old version, check out its tag.
 **Alternative: keep versions side by side.** If you have to support two
 versions at once, copy the file instead of renaming it. Both files can then
 be built at any time.
+
+## Collection sources
+
+Collections are downloaded from the galaxy servers in **`ee_galaxy_servers`**
+(`config/settings.yml`). The default list is:
+
+```yaml
+ee_galaxy_servers:
+  - name: pah                       # Private Automation Hub / AAP gateway: ONE entry ->
+    hub: pah.example.com            #   pah_published, pah_rh_certified, pah_validated, pah_community
+    token: "{{ vault_hub_token }}"
+  - name: certified                 # console.redhat.com certified content
+    url: https://console.redhat.com/api/automation-hub/content/published/
+    auth_url: https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token
+    token_name: rh_console          # -> vault_galaxy_tokens.rh_console
+  - name: validated                 # console.redhat.com validated content
+    url: https://console.redhat.com/api/automation-hub/content/validated/
+    auth_url: https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token
+    token_name: rh_console
+  - name: community                 # galaxy.ansible.com, no token
+    url: https://galaxy.ansible.com/
+```
+
+* **`hub:`** expands one Private Automation Hub entry into one server per
+  repository (`repositories:` to change which, `aap_version:` for pre-2.5
+  hubs). **`url:`** is any other galaxy server.
+* **Tokens**: `token:` sets one directly. Otherwise the token comes from
+  `vault_galaxy_tokens[<token_name or name>]` (`config/vault.yml`, or the
+  optional *EE Builder Galaxy Tokens* credential in AAP). Servers with no
+  token are used anonymously. A `token:` that refers to a missing secret
+  stops the build with a clear error.
+* `validate_certs:` and `timeout:` can be set per server. `validate_certs`
+  defaults to `ee_validate_certs`.
+* `build_ee.yml` writes these into an `ansible.cfg` that's only used in the
+  "galaxy" build stage, so **no token ends up in the image**. The build
+  output lists the servers in order, and whether each has a token.
+* An unreachable server is skipped with a `[WARNING]: Skipping Galaxy
+  server` line, and the build carries on with the others.
+
+> **Order is not strict priority.** ansible-galaxy asks **every** server and
+> installs the **newest** version that satisfies the requirement, wherever it
+> comes from. The order only breaks ties: with the same version on two
+> servers, the one listed first wins. If public Galaxy has a newer
+> `community.general` than your PAH, you get Galaxy's copy. To force a
+> server, pin it in the EE file:
+>
+> ```yaml
+> dependencies:
+>   galaxy:
+>     collections:
+>       - name: community.general
+>         source: pah_published      # a server name from the build output, or its URL
+> ```
+>
+> or pin `version:` to what your PAH has.
+
+To go back to the role's built-in single-hub config, remove
+`ee_galaxy_servers` and set `ee_ah_host` / `ee_ah_token`. With
+`ee_pull_collections_from_hub: false`, no `ansible.cfg` is written at all,
+and only galaxy.ansible.com is used.
 
 ## Destinations and registry credentials
 
@@ -415,7 +479,8 @@ The playbook enforces these rules and stops with a clear message if a file break
 | `authentication required` / `unauthorized` on push | Add or fix the entry for the **destination's host** (exact host:port) in `vault_registry_credentials`, and check the account can push to that namespace. |
 | `... has no "destination:"` | Add `destination:` to the EE file, set `ee_default_destination`, or build with `-e push=false`. |
 | `destination '...' is not valid` | Use `host/namespace`, lowercase, no `https://`, no image name or tag. |
-| Collection not found during build | The collection must be **synced into your Private Automation Hub** (published, rh-certified, validated or community repo). |
+| Collection not found during build | No server in `ee_galaxy_servers` has it: sync it into your Private Automation Hub, or add a galaxy server that has it. `[WARNING]: Skipping Galaxy server` lines in the build output show servers that couldn't be reached. |
+| A collection came from the internet instead of your PAH | ansible-galaxy installs the **newest** matching version from **any** server. Add `source: pah_published` (or another server name) to that collection in the EE file, or pin its `version:`. See [Collection sources](#collection-sources). |
 | `Conditionals must have a boolean result` | You passed a role boolean as `-e key=false`. Use JSON: `-e '{"key": false}'`. |
 | A Python package fails to compile | Add the build tools under `dependencies.system`, e.g. `gcc`, `python3.11-devel`. |
 | Need more build detail | `-e keep_context=true -e '{"ee_verbosity": 3}'`, then look in `~/ee-builds/` on the builder VM. |
